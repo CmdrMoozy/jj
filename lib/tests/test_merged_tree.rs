@@ -347,8 +347,8 @@ fn test_merged_tree_builder_file_dir_conflict_override() -> TestResult {
     Ok(())
 }
 
-/// `write_tree()` doesn't merge trees, so it can't write a conflicted override
-/// whose terms are trees.
+/// Resolving the overrides doesn't merge trees, so a builder that resolves
+/// them rejects a conflicted override whose terms are trees.
 #[test]
 #[should_panic(expected = "unresolved merges of trees")]
 fn test_merged_tree_builder_rejects_unresolved_tree_override() {
@@ -376,14 +376,13 @@ fn test_merged_tree_builder_rejects_unresolved_tree_override() {
     builder
         .set_or_remove_merge(dir_path.to_owned(), dir_merge)
         .unwrap();
-    builder.write_tree().block_on().unwrap();
 }
 
-/// `write_tree_unresolved()` writes a conflicted override as it is, even if
-/// it could be resolved, and keeps the sides and labels of the base tree,
-/// even if they end up the same.
+/// A builder created with `new_no_resolve()` writes a conflicted override as
+/// it is, even if it could be resolved, and keeps the sides and labels of the
+/// base tree, even if they end up the same.
 #[test]
-fn test_merged_tree_builder_write_tree_unresolved() -> TestResult {
+fn test_merged_tree_builder_no_resolve() -> TestResult {
     let test_repo = TestRepo::init();
     let repo = &test_repo.repo;
     let store = repo.store();
@@ -413,9 +412,9 @@ fn test_merged_tree_builder_write_tree_unresolved() -> TestResult {
         .block_on()?;
     assert!(!mergeable_value.is_resolved());
 
-    let mut tree_builder = MergedTreeBuilder::new(base_tree.clone());
+    let mut tree_builder = MergedTreeBuilder::new_no_resolve(base_tree.clone());
     tree_builder.set_or_remove_merge(mergeable_path.to_owned(), mergeable_value.clone())?;
-    let tree = tree_builder.write_tree_unresolved().block_on()?;
+    let tree = tree_builder.write_tree().block_on()?;
     let expected_tree = new_tree(
         &create_single_tree(
             repo,
@@ -431,7 +430,7 @@ fn test_merged_tree_builder_write_tree_unresolved() -> TestResult {
         ),
     );
     assert_tree_eq!(tree, expected_tree);
-    // `write_tree()` resolves the conflict
+    // A builder created with `new()` resolves the conflict
     let mut tree_builder = MergedTreeBuilder::new(base_tree.clone());
     tree_builder.set_or_remove_merge(mergeable_path.to_owned(), mergeable_value)?;
     let tree = tree_builder.write_tree().block_on()?;
@@ -444,11 +443,11 @@ fn test_merged_tree_builder_write_tree_unresolved() -> TestResult {
         .block_on()?
         .into_resolved()
         .unwrap();
-    let mut tree_builder = MergedTreeBuilder::new(base_tree.clone());
+    let mut tree_builder = MergedTreeBuilder::new_no_resolve(base_tree.clone());
     tree_builder.set_or_remove(conflicted_path.to_owned(), resolved_value.clone());
-    let tree = tree_builder.write_tree_unresolved().block_on()?;
+    let tree = tree_builder.write_tree().block_on()?;
     assert_tree_eq!(tree, new_tree(&side1, &side1, &side1));
-    // `write_tree()` simplifies the sides
+    // A builder created with `new()` simplifies the sides
     let mut tree_builder = MergedTreeBuilder::new(base_tree);
     tree_builder.set_or_remove(conflicted_path.to_owned(), resolved_value);
     let tree = tree_builder.write_tree().block_on()?;
@@ -459,10 +458,11 @@ fn test_merged_tree_builder_write_tree_unresolved() -> TestResult {
     Ok(())
 }
 
-/// `write_tree_unresolved()` accepts a conflicted override whose terms are
-/// trees. Overrides below it are applied to the tree in each term.
+/// A builder created with `new_no_resolve()` accepts a conflicted override
+/// whose terms are trees. Overrides below it are applied to the tree in each
+/// term.
 #[test]
-fn test_merged_tree_builder_write_tree_unresolved_tree_override() -> TestResult {
+fn test_merged_tree_builder_no_resolve_tree_override() -> TestResult {
     let test_repo = TestRepo::init();
     let repo = &test_repo.repo;
     let store = repo.store();
@@ -487,12 +487,12 @@ fn test_merged_tree_builder_write_tree_unresolved_tree_override() -> TestResult 
     assert!(dir_merge.is_tree() && !dir_merge.is_resolved());
     let empty_tree = new_tree([store.empty_tree_id(); 3]);
 
-    let mut tree_builder = MergedTreeBuilder::new(empty_tree.clone());
+    let mut tree_builder = MergedTreeBuilder::new_no_resolve(empty_tree.clone());
     tree_builder.set_or_remove_merge(dir_path.to_owned(), dir_merge.clone())?;
-    let tree = tree_builder.write_tree_unresolved().block_on()?;
+    let tree = tree_builder.write_tree().block_on()?;
     assert_tree_eq!(tree, source_tree);
 
-    let mut tree_builder = MergedTreeBuilder::new(empty_tree);
+    let mut tree_builder = MergedTreeBuilder::new_no_resolve(empty_tree);
     tree_builder.set_or_remove_merge(dir_path.to_owned(), dir_merge)?;
     tree_builder.set_or_remove_merge(
         file_b_path.to_owned(),
@@ -500,7 +500,7 @@ fn test_merged_tree_builder_write_tree_unresolved_tree_override() -> TestResult 
             .path_value(file_b_path)
             .block_on()?,
     )?;
-    let tree = tree_builder.write_tree_unresolved().block_on()?;
+    let tree = tree_builder.write_tree().block_on()?;
     let expected_side = |contents| {
         create_single_tree(repo, &[(file_a_path, contents), (file_b_path, "2")])
             .id()
