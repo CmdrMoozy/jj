@@ -451,6 +451,10 @@ pub trait MergedTreeValueExt {
     /// Whether this merge is present and not a tree
     fn is_file_like(&self) -> bool;
 
+    /// Whether this merge is a conflict between files and directories, i.e. is
+    /// not a tree but has terms that are trees.
+    fn is_file_dir_conflict(&self) -> bool;
+
     /// If this merge is a tree merge as defined by [`Self::is_tree()`], returns
     /// a merge of the `TreeId`s, with `None` in place of absent terms. If the
     /// merge contains non-tree terms that cancel out, all canceled terms are
@@ -497,6 +501,11 @@ where
 
     fn is_file_like(&self) -> bool {
         self.is_present() && !self.is_tree()
+    }
+
+    fn is_file_dir_conflict(&self) -> bool {
+        let mut terms = self.iter().flatten();
+        !self.is_tree() && terms.any(|term| matches!(term.borrow(), TreeValue::Tree(_)))
     }
 
     fn to_tree_id_merge(&self) -> Option<Merge<Option<TreeId>>> {

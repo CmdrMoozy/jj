@@ -611,23 +611,16 @@ pub trait DiffVisitor: Send + Sync {
     /// them match.
     fn visit_tree(&self, path: &RepoPath, visit: &Visit) -> DiffTreeStep;
 
-    /// Whether to treat a conflict between files and directories as a
-    /// directory if the matcher doesn't match its path. The conflict is
-    /// otherwise a single entry at its path, so files in its directories that
-    /// match are not in the diff.
-    fn walk_conflict_dirs(&self) -> bool {
+    /// Whether the diff has an entry for a conflict between files and
+    /// directories even if the matcher doesn't match its path, as long as
+    /// files in its directories may match. The entry has the values from both
+    /// trees as they are, also if only one of them is such a conflict.
+    ///
+    /// The diff doesn't look into the directories of such a conflict, so it
+    /// has no entries for the files in them. Without the entry for the
+    /// conflict, the caller can't tell that matching files may differ.
+    fn emit_file_dir_conflicts(&self) -> bool {
         false
-    }
-}
-
-/// Returns the terms of `value` that are directories, with absent in place of
-/// the other terms.
-fn dir_terms(value: MergedTreeVal<'_>) -> MergedTreeValue {
-    let dirs = value.map(|term| term.filter(|value| matches!(value, TreeValue::Tree(_))));
-    if dirs.iter().any(Option::is_some) {
-        dirs.map(|term| term.cloned())
-    } else {
-        Merge::absent()
     }
 }
 
@@ -763,13 +756,18 @@ impl<'matcher> TreeWalkVisitor<'matcher> for TreeDiffVisitor<'matcher> {
             // the matcher unnecessarily).
             let file_matches =
                 !(diff.before.is_tree() && diff.after.is_tree()) && self.matcher.matches(&path);
-            // A conflict between files and directories is a file-like entry. If
-            // the path doesn't match, the visitor may ask to walk its directories.
-            let diff = if !file_matches && self.visitor.walk_conflict_dirs() {
-                diff.map(dir_terms)
-            } else {
-                diff.map(|value| value.cloned())
-            };
+            // A conflict between files and directories is a file-like entry, so
+            // the walk doesn't descend into its directories. The visitor may ask
+            // for the entry if files in them may match.
+            if self.visitor.emit_file_dir_conflicts()
+                && (diff.before.is_file_dir_conflict() || diff.after.is_file_dir_conflict())
+            {
+                if file_matches || !self.matcher.visit(&path).is_nothing() {
+                    queue.emit(path, diff.map(|value| value.cloned()));
+                }
+                continue;
+            }
+            let diff = diff.map(|value| value.cloned());
             let tree_before = diff.before.is_tree();
             let tree_after = diff.after.is_tree();
             let tree_step = if tree_before || tree_after {

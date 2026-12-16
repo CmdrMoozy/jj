@@ -29,6 +29,9 @@ use itertools::Itertools as _;
 use jj_core::backend::BackendError;
 use jj_core::backend::BackendResult;
 use jj_core::backend::CommitId;
+use jj_core::backend::MergedTreeValue;
+use jj_core::backend::MergedTreeValueExt as _;
+use jj_core::backend::TreeValue;
 use jj_core::commit::Commit;
 use jj_core::commit::CommitIteratorExt as _;
 use jj_core::commit::conflict_label_for_commits;
@@ -37,7 +40,9 @@ use jj_core::index::Index;
 use jj_core::index::IndexResult;
 use jj_core::index::ResolvedChangeTargets;
 use jj_core::iter_util::fallible_any;
+use jj_core::matchers::IntersectionMatcher;
 use jj_core::matchers::Matcher;
+use jj_core::matchers::PrefixMatcher;
 use jj_core::matchers::Visit;
 use jj_core::merge::Diff;
 use jj_core::merge::Merge;
@@ -46,6 +51,7 @@ use jj_core::merged_tree::DiffVisitor;
 use jj_core::merged_tree::MergedTree;
 use jj_core::merged_tree_builder::MergedTreeBuilder;
 use jj_core::repo_path::RepoPath;
+use jj_core::repo_path::RepoPathBuf;
 use jj_core::revset_backend::RevsetStreamExt as _;
 
 use crate::commit_builder::CommitBuilder;
@@ -140,7 +146,7 @@ impl DiffVisitor for DiffFilesAndMatchedTrees {
         }
     }
 
-    fn walk_conflict_dirs(&self) -> bool {
+    fn emit_file_dir_conflicts(&self) -> bool {
         true
     }
 }
@@ -148,7 +154,8 @@ impl DiffVisitor for DiffFilesAndMatchedTrees {
 /// Returns the parts of `tree1` and `tree2` that are at matching paths and
 /// differ between the two trees. Each part has as many sides as its tree, and
 /// the same conflict labels. Directories that are the same in both trees are
-/// not read. Neither are directories in which every file matches.
+/// not read. Neither are directories in which every file matches. The
+/// exception is a directory in a conflict between files and directories.
 async fn differing_parts(
     tree1: &MergedTree,
     tree2: &MergedTree,
@@ -159,14 +166,31 @@ async fn differing_parts(
     let mut part1 = MergedTreeBuilder::new_no_resolve(empty_tree_like(tree1));
     let mut part2 = MergedTreeBuilder::new_no_resolve(empty_tree_like(tree2));
     let mut diff_stream = tree1.diff_with_visitor(tree2, matcher, &DiffFilesAndMatchedTrees);
+    let mut file_dir_conflicts = vec![];
     while let Some(entry) = diff_stream.next().await {
         let Diff { before, after } = entry.values?;
+        if before.is_file_dir_conflict() || after.is_file_dir_conflict() {
+            file_dir_conflicts.push(entry.path);
+            continue;
+        }
         part1
             .set_or_remove_merge(entry.path.clone(), before)
             .expect(arity_error);
         part2
             .set_or_remove_merge(entry.path, after)
             .expect(arity_error);
+    }
+    // The diff doesn't look into the directories of a conflict between files and
+    // directories, so it can't tell which parts of the conflict match. Filter the
+    // trees at its path instead.
+    for path in file_dir_conflicts {
+        let at_path = IntersectionMatcher::new(matcher, PrefixMatcher::new([&path]));
+        let (filtered1, filtered2) = try_join!(tree1.filtered(&at_path), tree2.filtered(&at_path))?;
+        let (value1, value2) = try_join!(terms_at(&filtered1, &path), terms_at(&filtered2, &path))?;
+        part1
+            .set_or_remove_merge(path.clone(), value1)
+            .expect(arity_error);
+        part2.set_or_remove_merge(path, value2).expect(arity_error);
     }
     // A conflict that's the same in both trees is not in the diff. Add it to both
     // parts anyway. Otherwise its sides in the destination wouldn't cancel out in
@@ -185,6 +209,22 @@ async fn differing_parts(
     // trees, and because a directory taken as a whole from a conflicted tree is
     // a conflicted value whose terms are trees.
     try_join!(part1.write_tree(), part2.write_tree())
+}
+
+/// Returns the value at `path` in each term of `tree`. Unlike
+/// `MergedTree::path_value()`, this doesn't resolve the value, so that every
+/// term keeps its place.
+async fn terms_at(tree: &MergedTree, path: &RepoPath) -> BackendResult<MergedTreeValue> {
+    let Some((dir, basename)) = path.split() else {
+        return Ok(tree.tree_ids().map(|id| Some(TreeValue::Tree(id.clone()))));
+    };
+    tree.tree_ids()
+        .try_map_async(async |tree_id| {
+            let root = tree.store().get_tree(RepoPathBuf::root(), tree_id).await?;
+            let dir_tree = root.sub_tree_recursive(dir).await?;
+            Ok(dir_tree.and_then(|tree| tree.value(basename).cloned()))
+        })
+        .await
 }
 
 /// Returns an empty tree with the sides and conflict labels of `tree`.

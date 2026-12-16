@@ -970,6 +970,37 @@ mod restore_tree_pruning_tests {
         Ok(())
     }
 
+    #[test_case("root-file:foo"; "file")]
+    #[test_case("root-glob:'*'"; "file by glob")]
+    #[test_case("root-file:foo | root-file:foo/bar"; "file and child")]
+    #[test_case("root-glob:'**/bar'"; "child")]
+    #[test_case("root:foo ~ root-file:foo"; "children")]
+    #[test_case("root:foo"; "file and children")]
+    fn test_restore_tree_parts_of_file_dir_conflict(fileset_str: &str) -> TestResult {
+        let mut env = PruneTestEnv::new();
+        let conflict = |env: &PruneTestEnv, file, child1, child2| {
+            env.conflict(&[
+                ("side 1", &[("foo", file), ("unchanged/x", "same")]),
+                ("base", &[("unchanged/x", "same")]),
+                (
+                    "side 2",
+                    &[
+                        ("foo/bar", child1),
+                        ("foo/baz", child2),
+                        ("unchanged/x", "same"),
+                    ],
+                ),
+            ])
+        };
+        let from = conflict(&env, "from file", "from bar", "from baz");
+        let into = conflict(&env, "into file", "into bar", "into baz");
+        env.forbid_reads_at(&[&from, &into], &["unchanged"]);
+
+        // This checks that the result is the same as with filtered trees
+        env.restore(&from, &into, fileset_str)?;
+        Ok(())
+    }
+
     #[test]
     fn test_restore_tree_conflicted_trees() -> TestResult {
         let mut env = PruneTestEnv::new();
