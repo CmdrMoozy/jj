@@ -104,17 +104,21 @@ pub async fn restore_tree(
     // TODO: using a merge is required for retaining conflict labels when restoring
     // from/into conflicted trees, but maybe we could optimize the case where both
     // trees are already resolved.
+    //
+    // The filtered trees are views, so they aren't written, and the directories
+    // that are the same in both trees are not read. Where a directory is the same,
+    // so are its filtered versions, and they cancel out in the merge.
     MergedTree::merge(Merge::from_vec(vec![
         (
-            destination.clone(),
+            destination.clone().into(),
             format!("{destination_label} (restore destination)"),
         ),
         (
-            base_tree.filtered(matcher).await?,
+            base_tree.filtered_view(matcher),
             format!("{RESTORE_BASE_LABEL} (from {destination_label})"),
         ),
         (
-            source.filtered(matcher).await?,
+            source.filtered_view(matcher),
             format!("restored files (from {source_label})"),
         ),
     ]))
