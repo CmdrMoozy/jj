@@ -30,6 +30,7 @@ use testutils::TestResult;
 use testutils::assert_tree_eq;
 use testutils::create_tree;
 use testutils::repo_path;
+use testutils::test_backend::TestBackend;
 
 #[test]
 fn test_simplify_conflict_after_resolving_parent() -> TestResult {
@@ -350,5 +351,31 @@ fn test_resolve_directory_cancellation_with_unresolved_terms() -> TestResult {
     assert_tree_eq!(resolved, expected);
     let again = resolved.clone().resolve().block_on()?;
     assert_tree_eq!(again, resolved);
+    Ok(())
+}
+
+#[test]
+fn test_merge_to_one_of_the_trees() -> TestResult {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let file1 = repo_path("dir/file1");
+    let file2 = repo_path("dir/file2");
+    let side1 = create_tree(repo, &[(file1, "changed"), (file2, "changed")]);
+    let base = create_tree(repo, &[(file1, "base"), (file2, "base")]);
+    let side2 = create_tree(repo, &[(file1, "base"), (file2, "changed")]);
+
+    // Each file resolves to its contents in `side1`, so `side1` is the result, and
+    // no tree needs to be written
+    let test_backend: &TestBackend = repo.store().backend_impl().unwrap();
+    let writes_before = test_backend.num_tree_writes();
+    let merged = MergedTree::merge(Merge::from_vec(vec![
+        (side1.clone(), "side 1".into()),
+        (base, "base".into()),
+        (side2, "side 2".into()),
+    ]))
+    .block_on()?;
+    assert_tree_eq!(merged, side1);
+    assert_eq!(test_backend.num_tree_writes(), writes_before);
     Ok(())
 }

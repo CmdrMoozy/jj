@@ -17,6 +17,7 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::future::ready;
 use std::iter::zip;
 use std::sync::Arc;
 use std::vec;
@@ -70,6 +71,8 @@ pub async fn merge_trees(store: &Arc<Store>, merge: Merge<TreeId>) -> BackendRes
 }
 
 struct MergedTreeInput {
+    /// The trees that are merged.
+    trees: Merge<Tree>,
     resolved: BTreeMap<RepoPathComponentBuf, TreeValue>,
     /// Entries that we're currently waiting for data for in order to resolve
     /// them. When this set becomes empty, we're ready to write the tree(s).
@@ -78,8 +81,9 @@ struct MergedTreeInput {
 }
 
 impl MergedTreeInput {
-    fn new(resolved: BTreeMap<RepoPathComponentBuf, TreeValue>) -> Self {
+    fn new(trees: Merge<Tree>, resolved: BTreeMap<RepoPathComponentBuf, TreeValue>) -> Self {
         Self {
+            trees,
             resolved,
             pending_lookup: HashSet::new(),
             conflicts: BTreeMap::new(),
@@ -231,11 +235,11 @@ impl TreeMerger {
         // If there are no non-trivial merges, we can write the tree now.
         if non_trivial.is_empty() {
             let backend_trees = Merge::resolved(backend::Tree::from_sorted_entries(resolved));
-            self.enqueue_tree_write(dir, backend_trees);
+            self.enqueue_tree_write(dir, &tree, backend_trees);
             return;
         }
 
-        let mut unmerged_tree = MergedTreeInput::new(resolved.into_iter().collect());
+        let mut unmerged_tree = MergedTreeInput::new(tree, resolved.into_iter().collect());
         for (basename, value) in non_trivial {
             let path = dir.join(&basename);
             unmerged_tree.pending_lookup.insert(basename);
@@ -259,8 +263,24 @@ impl TreeMerger {
         self.work.push(key, work_fut);
     }
 
-    fn enqueue_tree_write(&mut self, dir: RepoPathBuf, backend_trees: Merge<backend::Tree>) {
+    /// Schedules writing the result of merging `trees`.
+    fn enqueue_tree_write(
+        &mut self,
+        dir: RepoPathBuf,
+        trees: &Merge<Tree>,
+        backend_trees: Merge<backend::Tree>,
+    ) {
         let key = TreeMergeWorkItemKey::WriteTrees { dir: dir.clone() };
+        // If the result is the same as one of the merged trees, there's nothing to
+        // write.
+        if let Some(backend_tree) = backend_trees.as_resolved()
+            && let Some(tree) = trees.iter().find(|tree| tree.data() == backend_tree)
+        {
+            let result = Ok(Merge::resolved(tree.clone()));
+            let output = TreeMergerWorkOutput::WrittenTrees { dir, result };
+            self.work.push(key, ready(output));
+            return;
+        }
         let work_fut = write_trees(self.store.clone(), dir.clone(), backend_trees)
             .map(|result| TreeMergerWorkOutput::WrittenTrees { dir, result });
         self.work.push(key, work_fut);
@@ -282,7 +302,8 @@ impl TreeMerger {
         // conflict), schedule the writing of the tree(s) to the backend.
         if tree.pending_lookup.is_empty() {
             let tree = self.trees_to_resolve.remove(dir).unwrap();
-            self.enqueue_tree_write(dir.to_owned(), tree.into_backend_trees());
+            let trees = tree.trees.clone();
+            self.enqueue_tree_write(dir.to_owned(), &trees, tree.into_backend_trees());
         }
     }
 }
