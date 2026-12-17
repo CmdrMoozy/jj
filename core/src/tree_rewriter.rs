@@ -100,18 +100,21 @@ impl<'a, T: 'a> LimitedFutures<'a, T> {
     }
 }
 
-/// Rewrites each root tree in `roots` with its context, as decided by
-/// `visitor`, and returns the IDs of the rewritten trees. Subtrees that are
-/// shared between terms are read only once. When rewriting a conflicted tree,
-/// rewritten trees with identical contents are written at most once, and not at
-/// all if another term keeps a tree with those contents.
+/// Rewrites each tree in `roots` with its context, as decided by `visitor`, and
+/// returns the IDs of the rewritten trees. The trees in `roots` are at
+/// `root_dir`. Subtrees that are shared between terms are read only once. When
+/// rewriting a conflicted tree, rewritten trees with identical contents are
+/// written at most once, and not at all if another term keeps a tree with those
+/// contents.
 pub(crate) async fn rewrite_trees<V: TreeRewriteVisitor>(
     store: &Arc<Store>,
+    root_dir: &RepoPath,
     roots: Merge<(TreeId, V::Context)>,
     visitor: &V,
 ) -> BackendResult<Merge<TreeId>> {
     let mut rewriter = TreeRewriter {
         store: store.clone(),
+        root_dir: root_dir.to_owned(),
         visitor,
         work: LimitedFutures::new(store.concurrency()),
         scheduled_trees: HashSet::new(),
@@ -123,11 +126,11 @@ pub(crate) async fn rewrite_trees<V: TreeRewriteVisitor>(
         parent_trees: HashMap::new(),
     };
     for (tree_id, context) in roots.iter().unique() {
-        rewriter.schedule_read((RepoPathBuf::root(), tree_id.clone(), context.clone()));
+        rewriter.schedule_read((root_dir.to_owned(), tree_id.clone(), context.clone()));
     }
     rewriter.run().await?;
     Ok(roots.into_map(|(tree_id, context)| {
-        rewriter.rewritten_trees[&(RepoPathBuf::root(), tree_id, context)].clone()
+        rewriter.rewritten_trees[&(root_dir.to_owned(), tree_id, context)].clone()
     }))
 }
 
@@ -178,6 +181,8 @@ struct UnfinishedTree {
 
 struct TreeRewriter<'visitor, V: TreeRewriteVisitor> {
     store: Arc<Store>,
+    // The directory of the trees to rewrite
+    root_dir: RepoPathBuf,
     visitor: &'visitor V,
     // Pending reads and writes. We use `PrioritizedFutures` only to limit the
     // number of concurrent backend requests. We don't care about the order the
@@ -245,7 +250,7 @@ impl<V: TreeRewriteVisitor> TreeRewriter<'_, V> {
     fn record_written_tree(&mut self, key: TreeKey<V::Context>, tree_id: TreeId) {
         let (dir, _, _) = &key;
         // Add this entry to the parent tree(s) (unless this is a root tree)
-        if !dir.is_root() {
+        if *dir != self.root_dir {
             let is_empty = tree_id == *self.store.empty_tree_id();
             for (parent_key, index) in self.parent_trees.remove(&key).unwrap() {
                 let unfinished_tree = self.unfinished_trees.get_mut(&parent_key).unwrap();

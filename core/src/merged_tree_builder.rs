@@ -30,6 +30,7 @@ use crate::backend::TreeId;
 use crate::backend::TreeValue;
 use crate::merge::Merge;
 use crate::merged_tree::MergedTree;
+use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::repo_path::RepoPathComponentBuf;
 use crate::repo_path::RepoPathTree;
@@ -147,7 +148,7 @@ impl MergedTreeBuilder {
                 .map(|(term_index, tree_id)| (tree_id, root_has_conflict.then_some(term_index)))
                 .collect_vec(),
         );
-        rewrite_trees(&store, roots, &visitor).await
+        rewrite_trees(&store, RepoPath::root(), roots, &visitor).await
     }
 }
 

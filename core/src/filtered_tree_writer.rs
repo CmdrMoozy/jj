@@ -59,7 +59,7 @@ impl<'matcher> FilteredTreeWriter<'matcher> {
         let visitor = FilterVisitor {
             matcher: self.matcher,
         };
-        let tree_ids = rewrite_trees(&store, roots, &visitor).await?;
+        let tree_ids = rewrite_trees(&store, RepoPath::root(), roots, &visitor).await?;
         Ok(MergedTree::new(store, tree_ids, labels))
     }
 }
