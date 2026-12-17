@@ -72,6 +72,7 @@ pub struct TestBackendData {
     symlinks: HashMap<RepoPathBuf, HashMap<SymlinkId, String>>,
     copies: HashMap<CopyId, CopyHistory>,
     num_file_reads: usize,
+    num_tree_reads: usize,
     num_tree_writes: usize,
 }
 
@@ -156,6 +157,12 @@ impl TestBackend {
     /// the same data.
     pub fn num_file_reads(&self) -> usize {
         self.locked_data().num_file_reads
+    }
+
+    /// Number of `read_tree()` calls made so far, across all backends sharing
+    /// the same data. Reads of the empty tree are not counted.
+    pub fn num_tree_reads(&self) -> usize {
+        self.locked_data().num_tree_reads
     }
 
     /// Number of `write_tree()` calls made so far, across all backends sharing
@@ -361,7 +368,8 @@ impl Backend for TestBackend {
         }
         let path = path.to_owned();
         let id = id.clone();
-        self.run_async(move |data| {
+        self.run_async(move |mut data| {
+            data.num_tree_reads += 1;
             match data
                 .trees
                 .get(&path)

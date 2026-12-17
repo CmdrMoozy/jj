@@ -14,13 +14,18 @@
 
 //! Writes a version of a given `MergedTree` that's filtered by a `Matcher`.
 
+use std::sync::Arc;
+
 use crate::backend::BackendResult;
+use crate::backend::TreeId;
 use crate::backend::TreeValue;
 use crate::matchers::Matcher;
 use crate::matchers::Visit;
+use crate::merge::Merge;
 use crate::merged_tree::MergedTree;
 use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathComponentBuf;
+use crate::store::Store;
 use crate::tree::Tree;
 use crate::tree_rewriter::RewrittenEntry;
 use crate::tree_rewriter::TreeRewriteVisitor;
@@ -62,6 +67,20 @@ impl<'matcher> FilteredTreeWriter<'matcher> {
         let tree_ids = rewrite_trees(&store, RepoPath::root(), roots, &visitor).await?;
         Ok(MergedTree::new(store, tree_ids, labels))
     }
+}
+
+/// Writes a version of the tree with `tree_id` at `dir` that's filtered by
+/// `matcher`, and returns its ID. That's the ID of the empty tree if no file in
+/// the tree matches.
+pub(crate) async fn write_filtered_tree(
+    store: &Arc<Store>,
+    dir: &RepoPath,
+    tree_id: TreeId,
+    matcher: &dyn Matcher,
+) -> BackendResult<TreeId> {
+    let visitor = FilterVisitor { matcher };
+    let tree_ids = rewrite_trees(store, dir, Merge::resolved((tree_id, ())), &visitor).await?;
+    Ok(tree_ids.into_resolved().unwrap())
 }
 
 struct FilterVisitor<'matcher> {

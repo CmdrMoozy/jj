@@ -37,6 +37,9 @@ use jj_core::matchers::Matcher;
 use jj_core::matchers::NothingMatcher;
 use jj_core::matchers::PathGlobPattern;
 use jj_core::matchers::PrefixMatcher;
+use jj_core::matchers::Visit;
+use jj_core::matchers::VisitDirs;
+use jj_core::matchers::VisitFiles;
 use jj_core::merge::Diff;
 use jj_core::merge::Merge;
 use jj_core::merged_tree::MergedTree;
@@ -1903,6 +1906,339 @@ fn test_filtered_match_dir_but_no_files() {
     let filtered = tree.filtered(&matcher).block_on().unwrap();
     let empty_tree_id = repo.store().empty_tree_id();
     assert_eq!(*filtered.tree_ids(), Merge::resolved(empty_tree_id.clone()));
+}
+
+fn glob_matcher(glob: &str) -> GlobsMatcher {
+    let glob = PathGlobPattern::parse(glob).unwrap();
+    let mut builder = GlobsMatcher::builder();
+    builder.add(RepoPath::root(), &glob);
+    builder.build()
+}
+
+/// Matches the files that the wrapped matcher doesn't match. It's at the same
+/// address as the wrapped matcher.
+#[derive(Debug)]
+struct InvertedMatcher<M>(M);
+
+impl<M: Matcher> Matcher for InvertedMatcher<M> {
+    fn matches(&self, file: &RepoPath) -> bool {
+        !self.0.matches(file)
+    }
+
+    fn visit(&self, _dir: &RepoPath) -> Visit {
+        Visit::Specific {
+            dirs: VisitDirs::All,
+            files: VisitFiles::All,
+        }
+    }
+}
+
+/// Merges the given trees, each filtered by its matcher if it has one, and
+/// checks that the result with views is the same as with trees written by
+/// `MergedTree::filtered()`.
+fn merge_filtered(terms: &[(&MergedTree, Option<&dyn Matcher>)]) -> MergedTree {
+    let label = |index: usize| format!("term {index}");
+    let views = terms
+        .iter()
+        .enumerate()
+        .map(|(index, &(tree, matcher))| match matcher {
+            Some(matcher) => (tree.filtered_view(matcher), label(index)),
+            None => (tree.clone().into(), label(index)),
+        })
+        .collect_vec();
+    let merged = MergedTree::merge(Merge::from_vec(views))
+        .block_on()
+        .unwrap();
+    let trees = terms
+        .iter()
+        .enumerate()
+        .map(|(index, &(tree, matcher))| match matcher {
+            Some(matcher) => (tree.filtered(matcher).block_on().unwrap(), label(index)),
+            None => (tree.clone(), label(index)),
+        })
+        .collect_vec();
+    let expected = MergedTree::merge(Merge::from_vec(trees))
+        .block_on()
+        .unwrap();
+    assert_tree_eq!(merged, expected);
+    merged
+}
+
+/// Replaces the files in `tree1` that `matcher` matches by the ones in
+/// `tree2`, by merging filtered views of the two trees into `tree1`.
+fn replace_matching_files(
+    tree1: &MergedTree,
+    tree2: &MergedTree,
+    matcher: &dyn Matcher,
+) -> MergedTree {
+    merge_filtered(&[
+        (tree1, None),
+        (tree1, Some(matcher)),
+        (tree2, Some(matcher)),
+    ])
+}
+
+#[test]
+fn test_merge_filtered_views() {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let tree1 = create_tree(
+        repo,
+        &[
+            (repo_path("unchanged/a.rs"), "same"),
+            (repo_path("unchanged/b.txt"), "same"),
+            (repo_path("changed/a.rs"), "1"),
+            (repo_path("changed/b.txt"), "1"),
+            (repo_path("changed/sub/a.rs"), "1"),
+            (repo_path("unmatched/b.txt"), "1"),
+            (repo_path("removed/a.rs"), "1"),
+            (repo_path("removed/b.txt"), "1"),
+        ],
+    );
+    let tree2 = create_tree(
+        repo,
+        &[
+            (repo_path("unchanged/a.rs"), "same"),
+            (repo_path("unchanged/b.txt"), "same"),
+            (repo_path("changed/a.rs"), "2"),
+            (repo_path("changed/b.txt"), "2"),
+            (repo_path("changed/sub/a.rs"), "1"),
+            (repo_path("unmatched/b.txt"), "2"),
+            (repo_path("added/a.rs"), "2"),
+            (repo_path("added/b.txt"), "2"),
+        ],
+    );
+
+    // Replace the matching files in `tree1` by the ones in `tree2`
+    let matcher = glob_matcher("**/*.rs");
+    let test_backend: &TestBackend = repo.store().backend_impl().unwrap();
+    repo.store().clear_caches();
+    let reads_before = test_backend.num_tree_reads();
+    let writes_before = test_backend.num_tree_writes();
+    let merged = MergedTree::merge(Merge::from_vec(vec![
+        (tree1.clone().into(), "tree 1".to_owned()),
+        (tree1.filtered_view(&matcher), "filtered 1".to_owned()),
+        (tree2.filtered_view(&matcher), "filtered 2".to_owned()),
+    ]))
+    .block_on()
+    .unwrap();
+    // The trees read are the ones that differ: the two root trees, the two
+    // `changed` trees, the two `unmatched` trees, and the `removed` and `added`
+    // trees. `unchanged` and `changed/sub` are the same in both trees, so they
+    // are not read. The trees written are the ones of the result that differ
+    // from `tree1`, which doesn't include `unmatched`.
+    assert_eq!(test_backend.num_tree_reads() - reads_before, 8);
+    assert_eq!(test_backend.num_tree_writes() - writes_before, 4);
+    assert_tree_eq!(
+        merged,
+        create_tree(
+            repo,
+            &[
+                (repo_path("unchanged/a.rs"), "same"),
+                (repo_path("unchanged/b.txt"), "same"),
+                (repo_path("changed/a.rs"), "2"),
+                (repo_path("changed/b.txt"), "1"),
+                (repo_path("changed/sub/a.rs"), "1"),
+                (repo_path("unmatched/b.txt"), "1"),
+                (repo_path("removed/b.txt"), "1"),
+                (repo_path("added/a.rs"), "2"),
+            ],
+        )
+    );
+
+    replace_matching_files(&tree1, &tree2, &matcher);
+    // Whole directories match
+    let matcher = PrefixMatcher::new([repo_path("changed"), repo_path("added")]);
+    replace_matching_files(&tree1, &tree2, &matcher);
+    // Every file matches, or none
+    replace_matching_files(&tree1, &tree2, &EverythingMatcher);
+    replace_matching_files(&tree1, &tree2, &NothingMatcher);
+}
+
+#[test]
+fn test_merge_filtered_views_same_tree() {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let tree1 = create_tree(
+        repo,
+        &[(repo_path("dir/a.rs"), "1"), (repo_path("dir/b.txt"), "1")],
+    );
+    let tree2 = create_tree(
+        repo,
+        &[(repo_path("dir/a.rs"), "2"), (repo_path("dir/b.txt"), "2")],
+    );
+
+    // Two views of the same tree with the same matcher cancel out without any
+    // tree being read
+    let matcher = glob_matcher("**/*.rs");
+    let test_backend: &TestBackend = repo.store().backend_impl().unwrap();
+    repo.store().clear_caches();
+    let reads_before = test_backend.num_tree_reads();
+    let merged = MergedTree::merge(Merge::from_vec(vec![
+        (tree1.clone().into(), "tree 1".to_owned()),
+        (tree2.filtered_view(&matcher), "filtered 2".to_owned()),
+        (tree2.filtered_view(&matcher), "filtered 2".to_owned()),
+    ]))
+    .block_on()
+    .unwrap();
+    assert_tree_eq!(merged, tree1);
+    assert_eq!(test_backend.num_tree_reads(), reads_before);
+
+    // They don't cancel out if the matchers match different files, even if they
+    // are of the same type or at the same address
+    let other_matcher = glob_matcher("**/*.txt");
+    let merged = merge_filtered(&[
+        (&tree1, None),
+        (&tree2, Some(&matcher)),
+        (&tree2, Some(&other_matcher)),
+    ]);
+    assert!(merged.has_conflict());
+    let inverted_matcher = InvertedMatcher(glob_matcher("**/*.rs"));
+    let merged = merge_filtered(&[
+        (&tree1, None),
+        (&tree2, Some(&inverted_matcher.0)),
+        (&tree2, Some(&inverted_matcher)),
+    ]);
+    assert!(merged.has_conflict());
+}
+
+#[test]
+fn test_merge_filtered_view_alone() {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let side = |content| {
+        create_tree(
+            repo,
+            &[
+                (repo_path("dir/a.rs"), content),
+                (repo_path("dir/b.txt"), content),
+                (repo_path("dir/sub/a.rs"), "same"),
+                (repo_path("other/b.txt"), "same"),
+            ],
+        )
+    };
+    let tree = side("1");
+    let matcher = glob_matcher("**/*.rs");
+    let merged = merge_filtered(&[(&tree, Some(&matcher))]);
+    assert_tree_eq!(merged, tree.filtered(&matcher).block_on().unwrap());
+
+    // The conflict in the files that don't match is not in the result
+    let conflicted = MergedTree::merge_no_resolve(Merge::from_vec(vec![
+        (side("1"), "side 1".to_owned()),
+        (side("base"), "base".to_owned()),
+        (side("2"), "side 2".to_owned()),
+    ]));
+    let matcher = glob_matcher("**/*.txt");
+    let merged = merge_filtered(&[(&conflicted, Some(&matcher))]);
+    assert!(merged.has_conflict());
+    let matcher = glob_matcher("**/sub/*");
+    let merged = merge_filtered(&[(&conflicted, Some(&matcher))]);
+    assert_tree_eq!(
+        merged,
+        create_tree(repo, &[(repo_path("dir/sub/a.rs"), "same")])
+    );
+}
+
+#[test]
+fn test_merge_filtered_views_file_dir_conflict() {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let file_tree = create_tree(repo, &[(repo_path("foo"), "file")]);
+    let dir_tree = create_tree(
+        repo,
+        &[(repo_path("foo/a.rs"), "1"), (repo_path("foo/b.txt"), "1")],
+    );
+    let empty_tree = create_tree(repo, &[]);
+
+    // The filtered directory is a term of the conflict
+    let matcher = glob_matcher("**/*.rs");
+    let merged = merge_filtered(&[
+        (&file_tree, None),
+        (&empty_tree, None),
+        (&dir_tree, Some(&matcher)),
+    ]);
+    assert_eq!(
+        merged.path_value(repo_path("foo")).block_on().unwrap(),
+        Merge::from_vec(vec![
+            file_tree.path_value(repo_path("foo")).block_on().unwrap(),
+            Merge::absent(),
+            create_tree(repo, &[(repo_path("foo/a.rs"), "1")])
+                .path_value(repo_path("foo"))
+                .block_on()
+                .unwrap(),
+        ])
+        .flatten()
+    );
+
+    // There's no conflict if no file in the directory matches, or if the same
+    // filtered directory is on both sides of a diff
+    let no_match = glob_matcher("**/*.md");
+    let merged = merge_filtered(&[
+        (&file_tree, None),
+        (&empty_tree, None),
+        (&dir_tree, Some(&no_match)),
+    ]);
+    assert_tree_eq!(merged, file_tree);
+    let merged = merge_filtered(&[
+        (&file_tree, None),
+        (&dir_tree, Some(&matcher)),
+        (&dir_tree, Some(&matcher)),
+    ]);
+    assert_tree_eq!(merged, file_tree);
+}
+
+#[test]
+fn test_merge_filtered_views_conflicted() {
+    let test_repo = TestRepo::init();
+    let repo = &test_repo.repo;
+
+    let side = |rs: &str, txt: &str| {
+        create_tree(
+            repo,
+            &[
+                (repo_path("dir/a.rs"), rs),
+                (repo_path("dir/b.txt"), txt),
+                (repo_path("unchanged/a.rs"), "same"),
+            ],
+        )
+    };
+    let conflict = |rs: [&str; 3], txt: [&str; 3]| {
+        MergedTree::merge_no_resolve(Merge::from_vec(vec![
+            (side(rs[0], txt[0]), "side 1".to_owned()),
+            (side(rs[1], txt[1]), "base".to_owned()),
+            (side(rs[2], txt[2]), "side 2".to_owned()),
+        ]))
+    };
+    let matcher = glob_matcher("**/*.rs");
+    let rs_path = repo_path("dir/a.rs");
+    let txt_path = repo_path("dir/b.txt");
+    let value = |tree: &MergedTree, path| tree.path_value(path).block_on().unwrap().simplify();
+
+    // Replace a conflict by a resolved file and the other way around
+    let tree1 = conflict(["1", "base", "2"], ["1", "base", "2"]);
+    let tree2 = side("resolved", "resolved");
+    let merged = replace_matching_files(&tree1, &tree2, &matcher);
+    assert_eq!(value(&merged, rs_path), value(&tree2, rs_path));
+    assert_eq!(value(&merged, txt_path), value(&tree1, txt_path));
+    let merged = replace_matching_files(&tree2, &tree1, &matcher);
+    assert_eq!(value(&merged, rs_path), value(&tree1, rs_path));
+    assert_eq!(value(&merged, txt_path), value(&tree2, txt_path));
+
+    // Replace a conflict by another conflict
+    let tree2 = conflict(["3", "other base", "4"], ["3", "other base", "4"]);
+    let merged = replace_matching_files(&tree1, &tree2, &matcher);
+    assert_eq!(value(&merged, rs_path), value(&tree2, rs_path));
+    assert_eq!(value(&merged, txt_path), value(&tree1, txt_path));
+
+    // The conflict in the files that don't match is the same in both trees
+    let tree2 = conflict(["3", "3", "3"], ["1", "base", "2"]);
+    let merged = replace_matching_files(&tree1, &tree2, &matcher);
+    assert_eq!(value(&merged, rs_path), value(&tree2, rs_path));
+    assert_eq!(value(&merged, txt_path), value(&tree1, txt_path));
 }
 
 /// Diff two resolved trees

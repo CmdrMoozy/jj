@@ -18,7 +18,10 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::future::ready;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::iter::zip;
+use std::ptr;
 use std::sync::Arc;
 use std::vec;
 
@@ -33,11 +36,14 @@ use crate::backend::BackendError;
 use crate::backend::BackendResult;
 use crate::backend::MergedTreeVal;
 use crate::backend::MergedTreeValue;
-use crate::backend::MergedTreeValueExt as _;
 use crate::backend::TreeId;
 use crate::backend::TreeValue;
 use crate::files;
+use crate::filtered_tree_writer::write_filtered_tree;
+use crate::matchers::Matcher;
+use crate::matchers::Visit;
 use crate::merge::Merge;
+use crate::merge::MergeBuilder;
 use crate::merge::SameChange;
 use crate::merged_tree::all_merged_tree_entries;
 use crate::object_id::ObjectId as _;
@@ -45,15 +51,62 @@ use crate::repo_path::RepoPath;
 use crate::repo_path::RepoPathBuf;
 use crate::repo_path::RepoPathComponentBuf;
 use crate::store::Store;
-use crate::tree::ToTreeMergeExt as _;
 use crate::tree::Tree;
 use crate::tree_walk::PrioritizedFutures;
 
 /// The returned conflict will either be resolved or have the same number of
 /// sides as the input.
 pub async fn merge_trees(store: &Arc<Store>, merge: Merge<TreeId>) -> BackendResult<Merge<TreeId>> {
+    merge_filtered_trees(store, merge.into_map(|tree_id| (tree_id, None))).await
+}
+
+/// A matcher that a term of a merge of trees is filtered by. The term then has
+/// only the files that match, as a tree written by `MergedTree::filtered()`
+/// does.
+///
+/// Two filters are equal if they are the same matcher object. Trees that are
+/// equal then stay equal when filtered, so the merge can tell that without
+/// reading them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TreeFilter<'a>(pub &'a dyn Matcher);
+
+impl PartialEq for TreeFilter<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        // The vtables are compared as well, because another matcher can be at the
+        // same address, such as the first field of this one, or another one of
+        // zero size. Matchers with the same vtable at the same address match the
+        // same files. Vtables can be duplicated, so a matcher may not be equal to
+        // itself. That only means that more trees are read.
+        ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for TreeFilter<'_> {}
+
+impl Hash for TreeFilter<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        ptr::from_ref(self.0).cast::<()>().hash(state);
+    }
+}
+
+/// A tree to merge, and the filter to apply to it, if any.
+pub(crate) type FilteredTreeId<'a> = (TreeId, Option<TreeFilter<'a>>);
+
+/// The value of a term at a path, and the filter that's still to be applied to
+/// it, if any. Only a tree has a filter, because a file is either in the
+/// filtered term or it isn't.
+type TermValue<'a, V = TreeValue> = (V, Option<TreeFilter<'a>>);
+
+/// Like `merge_trees()`, but the trees that have a filter are filtered by it
+/// first. The filtered trees are not written to the backend, and their
+/// directories are only read where the merge needs them.
+pub(crate) async fn merge_filtered_trees(
+    store: &Arc<Store>,
+    merge: Merge<FilteredTreeId<'_>>,
+) -> BackendResult<Merge<TreeId>> {
     let merge = match merge.into_resolved() {
-        Ok(tree) => return Ok(Merge::resolved(tree)),
+        Ok((tree_id, None)) => return Ok(Merge::resolved(tree_id)),
+        Ok(tree) => Merge::resolved(tree),
         Err(merge) => merge,
     };
 
@@ -62,12 +115,58 @@ pub async fn merge_trees(store: &Arc<Store>, merge: Merge<TreeId>) -> BackendRes
         trees_to_resolve: BTreeMap::new(),
         work: PrioritizedFutures::new(store.concurrency()),
     };
-    merger.enqueue_tree_read(
-        RepoPathBuf::root(),
-        merge.map(|tree_id| Some(TreeValue::Tree(tree_id.clone()))),
-    );
+    merger.enqueue_tree_read(RepoPathBuf::root(), merge.into_map(Some));
     let trees = merger.merge().await?;
     Ok(trees.map(|tree| tree.id().clone()))
+}
+
+/// Returns the value a term has at `path`, given that its tree has `value`
+/// there and that `filter` is applied to the tree.
+fn filter_value<'a, 'v>(
+    path: &RepoPath,
+    value: &'v TreeValue,
+    filter: Option<TreeFilter<'a>>,
+) -> Option<TermValue<'a, &'v TreeValue>> {
+    let Some(TreeFilter(matcher)) = filter else {
+        return Some((value, None));
+    };
+    if matches!(value, TreeValue::Tree(_)) {
+        let visit = matcher.visit(path);
+        if visit.is_nothing() {
+            None
+        } else if visit == Visit::AllRecursively {
+            Some((value, None))
+        } else {
+            Some((value, filter))
+        }
+    } else {
+        matcher.matches(path).then_some((value, None))
+    }
+}
+
+/// If `values` is a merge of trees, returns the trees. As for
+/// [`MergedTreeValueExt::is_tree()`](crate::backend::MergedTreeValueExt::is_tree),
+/// terms that aren't trees don't count if they cancel out.
+fn to_tree_merge<'a>(
+    values: &Merge<Option<TermValue<'a>>>,
+) -> Option<Merge<Option<FilteredTreeId<'a>>>> {
+    let convert_term = |term: &Option<TermValue<'a>>| match term {
+        None => Ok(None),
+        Some((TreeValue::Tree(tree_id), filter)) => Ok(Some((tree_id.clone(), *filter))),
+        Some(_) => Err(()),
+    };
+    if let Ok(trees) = values.try_map(convert_term) {
+        return Some(trees);
+    }
+    let has_tree = |term: &Option<TermValue<'a>>| matches!(term, Some((TreeValue::Tree(_), _)));
+    if !values.iter().any(has_tree) {
+        return None;
+    }
+    values
+        .clone()
+        .replace_canceled_terms(None)
+        .try_map(convert_term)
+        .ok()
 }
 
 struct MergedTreeInput {
@@ -149,10 +248,12 @@ impl MergedTreeInput {
 }
 
 /// The result from an asynchronously scheduled work item.
-enum TreeMergerWorkOutput {
-    /// Trees that have been read (i.e. `Read` is past tense)
+enum TreeMergerWorkOutput<'a> {
+    /// Trees that have been read (i.e. `Read` is past tense), and the filter
+    /// to apply to each of them
     ReadTrees {
         dir: RepoPathBuf,
+        filters: Merge<Option<TreeFilter<'a>>>,
         result: BackendResult<Merge<Tree>>,
     },
     WrittenTrees {
@@ -176,21 +277,25 @@ enum TreeMergeWorkItemKey {
     ReadTrees { dir: RepoPathBuf },
 }
 
-struct TreeMerger {
+struct TreeMerger<'a> {
     store: Arc<Store>,
     // Trees we're currently working on.
     trees_to_resolve: BTreeMap<RepoPathBuf, MergedTreeInput>,
     // Reads, writes, and file merges, polled up to the backend's concurrency limit.
-    work: PrioritizedFutures<'static, TreeMergeWorkItemKey, TreeMergerWorkOutput>,
+    work: PrioritizedFutures<'a, TreeMergeWorkItemKey, TreeMergerWorkOutput<'a>>,
 }
 
-impl TreeMerger {
+impl<'a> TreeMerger<'a> {
     async fn merge(mut self) -> BackendResult<Merge<Tree>> {
         while let Some((_key, work_item)) = poll_fn(|cx| self.work.poll_next(cx)).await {
             match work_item {
-                TreeMergerWorkOutput::ReadTrees { dir, result } => {
+                TreeMergerWorkOutput::ReadTrees {
+                    dir,
+                    filters,
+                    result,
+                } => {
                     let tree = result?;
-                    self.process_tree(dir, tree);
+                    self.process_tree(dir, tree, &filters);
                 }
                 TreeMergerWorkOutput::WrittenTrees { dir, result } => {
                     let tree = result?;
@@ -216,19 +321,49 @@ impl TreeMerger {
         unreachable!("There was no work item for writing the root tree");
     }
 
-    fn process_tree(&mut self, dir: RepoPathBuf, tree: Merge<Tree>) {
+    fn process_tree(
+        &mut self,
+        dir: RepoPathBuf,
+        tree: Merge<Tree>,
+        filters: &Merge<Option<TreeFilter<'a>>>,
+    ) {
         // First resolve trivial merges (those that we don't need to load any more data
         // for)
         let same_change = self.store.merge_options().same_change;
+        let has_filter = filters.iter().any(Option::is_some);
         let mut resolved = vec![];
         let mut non_trivial = vec![];
         for (basename, path_merge) in all_merged_tree_entries(&tree) {
-            if let Some(value) = path_merge.resolve_trivial(same_change) {
-                if let Some(value) = value.cloned() {
-                    resolved.push((basename.to_owned(), value));
+            if !has_filter {
+                if let Some(value) = path_merge.resolve_trivial(same_change) {
+                    if let Some(value) = value.cloned() {
+                        resolved.push((basename.to_owned(), value));
+                    }
+                } else {
+                    let values = path_merge.map(|value| value.cloned().map(|value| (value, None)));
+                    non_trivial.push((basename.to_owned(), values));
                 }
-            } else {
-                non_trivial.push((basename.to_owned(), path_merge.cloned()));
+                continue;
+            }
+            let path = dir.join(basename);
+            let values: MergeBuilder<_> = zip(path_merge, filters)
+                .map(|(value, filter)| filter_value(&path, value?, *filter))
+                .collect();
+            let values = values.build();
+            match values.resolve_trivial(same_change) {
+                Some(None) => {}
+                Some(&Some((value, None))) => resolved.push((basename.to_owned(), value.clone())),
+                // The filtered tree is the result, so only that tree needs to be read.
+                Some(&Some((value, filter))) => {
+                    let values = Merge::normal((value.clone(), filter));
+                    non_trivial.push((basename.to_owned(), values));
+                }
+                None => {
+                    let to_owned =
+                        |&(value, filter): &TermValue<'a, &TreeValue>| (value.clone(), filter);
+                    let values = values.map(|term| term.as_ref().map(to_owned));
+                    non_trivial.push((basename.to_owned(), values));
+                }
             }
         }
 
@@ -243,8 +378,8 @@ impl TreeMerger {
         for (basename, value) in non_trivial {
             let path = dir.join(&basename);
             unmerged_tree.pending_lookup.insert(basename);
-            if value.is_tree() {
-                self.enqueue_tree_read(path, value);
+            if let Some(trees) = to_tree_merge(&value) {
+                self.enqueue_tree_read(path, trees);
             } else {
                 // TODO: If it's e.g. a dir/file conflict, there's no need to try to
                 // resolve it as a file. We should mark them to
@@ -256,10 +391,21 @@ impl TreeMerger {
         self.trees_to_resolve.insert(dir, unmerged_tree);
     }
 
-    fn enqueue_tree_read(&mut self, dir: RepoPathBuf, value: MergedTreeValue) {
+    fn enqueue_tree_read(&mut self, dir: RepoPathBuf, trees: Merge<Option<FilteredTreeId<'a>>>) {
         let key = TreeMergeWorkItemKey::ReadTrees { dir: dir.clone() };
-        let work_fut = read_trees(self.store.clone(), dir.clone(), value)
-            .map(|result| TreeMergerWorkOutput::ReadTrees { dir, result });
+        let (tree_ids, filters) = trees
+            .into_map(|tree| match tree {
+                Some((tree_id, filter)) => (Some(tree_id), filter),
+                None => (None, None),
+            })
+            .unzip();
+        let work_fut = read_trees(self.store.clone(), dir.clone(), tree_ids).map(|result| {
+            TreeMergerWorkOutput::ReadTrees {
+                dir,
+                filters,
+                result,
+            }
+        });
         self.work.push(key, work_fut);
     }
 
@@ -286,7 +432,7 @@ impl TreeMerger {
         self.work.push(key, work_fut);
     }
 
-    fn enqueue_file_merge(&mut self, path: RepoPathBuf, value: MergedTreeValue) {
+    fn enqueue_file_merge(&mut self, path: RepoPathBuf, value: Merge<Option<TermValue<'a>>>) {
         let key = TreeMergeWorkItemKey::MergeFiles { path: path.clone() };
         let work_fut = resolve_file_values_owned(self.store.clone(), path.clone(), value)
             .map(|result| TreeMergerWorkOutput::MergedFiles { path, result });
@@ -308,16 +454,19 @@ impl TreeMerger {
     }
 }
 
+/// Reads the trees with the given IDs at `dir`, with empty trees for the
+/// absent terms.
 async fn read_trees(
     store: Arc<Store>,
     dir: RepoPathBuf,
-    value: MergedTreeValue,
+    tree_ids: Merge<Option<TreeId>>,
 ) -> BackendResult<Merge<Tree>> {
-    let trees = value
-        .to_tree_merge(&store, &dir)
-        .await?
-        .expect("Should be tree merge");
-    Ok(trees)
+    tree_ids
+        .try_map_async(async |tree_id| match tree_id {
+            Some(tree_id) => store.get_tree(dir.clone(), tree_id).await,
+            None => Ok(Tree::empty(store.clone(), dir.clone())),
+        })
+        .await
 }
 
 async fn write_trees(
@@ -339,10 +488,48 @@ async fn write_trees(
 async fn resolve_file_values_owned(
     store: Arc<Store>,
     path: RepoPathBuf,
-    values: MergedTreeValue,
+    values: Merge<Option<TermValue<'_>>>,
 ) -> BackendResult<MergedTreeValue> {
+    let values = write_filtered_terms(&store, &path, values).await?;
     let maybe_resolved = try_resolve_file_values(&store, &path, &values).await?;
     Ok(maybe_resolved.unwrap_or(values))
+}
+
+/// Applies the filters of the terms of `values` that have one, by writing the
+/// filtered trees. A term whose filtered tree is empty becomes absent.
+///
+/// This is for a filtered tree that conflicts with a file. The tree is then a
+/// term of the conflict, so there's no way around writing it.
+async fn write_filtered_terms(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    values: Merge<Option<TermValue<'_>>>,
+) -> BackendResult<MergedTreeValue> {
+    let mut written: Vec<(FilteredTreeId<'_>, Option<TreeValue>)> = vec![];
+    let mut new_values = MergeBuilder::default();
+    for term in values {
+        let new_value = match term {
+            Some((TreeValue::Tree(tree_id), Some(filter))) => {
+                let tree = (tree_id, Some(filter));
+                if let Some((_, value)) = written.iter().find(|(written, _)| *written == tree) {
+                    value.clone()
+                } else {
+                    // This rewrite has its own limit on concurrent requests, on top of
+                    // the one of the merge that this is a work item of.
+                    let new_tree_id =
+                        write_filtered_tree(store, path, tree.0.clone(), filter.0).await?;
+                    let value = (new_tree_id != *store.empty_tree_id())
+                        .then_some(TreeValue::Tree(new_tree_id));
+                    written.push((tree, value.clone()));
+                    value
+                }
+            }
+            Some((value, _)) => Some(value),
+            None => None,
+        };
+        new_values.extend([new_value]);
+    }
+    Ok(new_values.build())
 }
 
 /// Tries to resolve file conflicts by merging the file contents. Treats missing

@@ -46,6 +46,7 @@ use crate::copies::copies_tree_diff_stream;
 use crate::filtered_tree_writer::FilteredTreeWriter;
 use crate::matchers::EverythingMatcher;
 use crate::matchers::Matcher;
+use crate::matchers::Visit;
 use crate::merge::Diff;
 use crate::merge::Merge;
 use crate::merge::MergeBuilder;
@@ -56,6 +57,9 @@ use crate::store::Store;
 use crate::tree::ToTreeMergeExt as _;
 use crate::tree::Tree;
 use crate::tree::TreeMergeExt as _;
+use crate::tree_merge::FilteredTreeId;
+use crate::tree_merge::TreeFilter;
+use crate::tree_merge::merge_filtered_trees;
 use crate::tree_merge::merge_trees;
 use crate::tree_walk::OrderedTreeWalk;
 use crate::tree_walk::TreeWalkQueue;
@@ -68,6 +72,27 @@ pub struct MergedTree {
     store: Arc<Store>,
     tree_ids: Merge<TreeId>,
     labels: ConflictLabels,
+}
+
+/// A tree to merge with other trees by `MergedTree::merge()`: either a
+/// `MergedTree` as it is, or the files in it that match a matcher, as returned
+/// by `MergedTree::filtered_view()`.
+///
+/// A filtered view isn't written to the backend, and the merge only reads the
+/// directories of it that it can't do without. For example, where two views
+/// with the same matcher have the same directory, they have the same files in
+/// it, whichever of them match, so the two cancel out or count as the same
+/// change.
+#[derive(Clone, Debug)]
+pub struct MergedTreeView<'a> {
+    tree: MergedTree,
+    filter: Option<TreeFilter<'a>>,
+}
+
+impl From<MergedTree> for MergedTreeView<'_> {
+    fn from(tree: MergedTree) -> Self {
+        Self { tree, filter: None }
+    }
 }
 
 impl fmt::Debug for MergedTree {
@@ -168,25 +193,35 @@ impl MergedTree {
     /// Tries to resolve any conflicts, resolving any conflicts that can be
     /// automatically resolved and leaving the rest unresolved.
     pub async fn resolve(self) -> BackendResult<Self> {
-        let merged = merge_trees(&self.store, self.tree_ids).await?;
-        // If the result can be resolved, then `merge_trees()` above would have returned
-        // a resolved merge. However, that function will always preserve the arity of
-        // conflicts it cannot resolve. So we simplify the conflict again
+        let trees = self.tree_ids.into_map(|tree_id| (tree_id, None));
+        Self::resolve_filtered(self.store, trees, self.labels).await
+    }
+
+    /// Like `resolve()`, for a merge of trees that may have filters.
+    async fn resolve_filtered(
+        store: Arc<Store>,
+        trees: Merge<FilteredTreeId<'_>>,
+        labels: ConflictLabels,
+    ) -> BackendResult<Self> {
+        let merged = merge_filtered_trees(&store, trees).await?;
+        // If the result can be resolved, then `merge_filtered_trees()` above would
+        // have returned a resolved merge. However, that function will always preserve
+        // the arity of conflicts it cannot resolve. So we simplify the conflict again
         // here to possibly reduce a complex conflict to a simpler one.
         let (simplified_labels, simplified) = if merged.is_resolved() {
             (ConflictLabels::unlabeled(), merged)
         } else {
-            self.labels.simplify_with(&merged)
+            labels.simplify_with(&merged)
         };
         // If debug assertions are enabled, check that the merge was idempotent. In
         // particular, that this last simplification doesn't enable further automatic
         // resolutions
         if cfg!(debug_assertions) {
-            let re_merged = merge_trees(&self.store, simplified.clone()).await.unwrap();
+            let re_merged = merge_trees(&store, simplified.clone()).await.unwrap();
             debug_assert_eq!(re_merged, simplified);
         }
         Ok(Self {
-            store: self.store,
+            store,
             tree_ids: simplified,
             labels: simplified_labels,
         })
@@ -347,8 +382,41 @@ impl MergedTree {
     /// has been written to the backend; it is not a lazily calculated  view of
     /// the original tree. The arity and conflict labels will be the same as
     /// this tree's.
+    ///
+    /// If the filtered tree is only needed for merging it with other trees,
+    /// use `filtered_view()` instead.
     pub async fn filtered(&self, matcher: &dyn Matcher) -> BackendResult<Self> {
         FilteredTreeWriter::new(self, matcher).write().await
+    }
+
+    /// Returns a view of this tree that has only the files matched by
+    /// `matcher`, for merging it with other trees by `merge()`. No filtered
+    /// tree is written to the backend, and the directories that the merge can
+    /// do without are not read.
+    ///
+    /// The merge has the same result as with the tree returned by `filtered()`,
+    /// with one exception. If the result is conflicted and some terms of the
+    /// conflict are the same, other ones of them may be kept, with their
+    /// labels. Filtered trees that turn out to be the same are simplified away
+    /// before written trees are merged, but views can only be compared once
+    /// they have been merged.
+    ///
+    /// Views cancel out without being read only if they have the same
+    /// `matcher` object, not if their matchers just match the same files.
+    pub fn filtered_view<'a>(&self, matcher: &'a dyn Matcher) -> MergedTreeView<'a> {
+        let visit = matcher.visit(RepoPath::root());
+        if visit == Visit::AllRecursively {
+            return self.clone().into();
+        }
+        if visit.is_nothing() {
+            let empty_tree_id = self.store.empty_tree_id();
+            let tree_ids = self.tree_ids.map(|_| empty_tree_id.clone());
+            return Self::new(self.store.clone(), tree_ids, self.labels.clone()).into();
+        }
+        MergedTreeView {
+            tree: self.clone(),
+            filter: Some(TreeFilter(matcher)),
+        }
     }
 
     /// Like `diff()` but takes the given copy records into account.
@@ -377,33 +445,55 @@ impl MergedTree {
     /// conflict arises. However, if one of the input trees is already
     /// conflicted, the corresponding label will be ignored, and its existing
     /// labels will be used instead.
-    pub async fn merge(merge: Merge<(Self, String)>) -> BackendResult<Self> {
-        Self::merge_no_resolve(merge).resolve().await
+    ///
+    /// The trees can be given as `MergedTree`s or as `MergedTreeView`s.
+    pub async fn merge<'a>(
+        merge: Merge<(impl Into<MergedTreeView<'a>>, String)>,
+    ) -> BackendResult<Self> {
+        let merge = merge.into_map(|(view, label)| (view.into(), label));
+        let (store, trees, labels) = flatten_views(merge);
+        Self::resolve_filtered(store, trees, labels).await
     }
 
     /// Merges the provided trees into a single `MergedTree`, without attempting
     /// to resolve file conflicts.
     pub fn merge_no_resolve(merge: Merge<(Self, String)>) -> Self {
-        debug_assert!(
-            merge
-                .iter()
-                .map(|(tree, _)| Arc::as_ptr(tree.store()))
-                .all_equal()
-        );
-        let store = merge.first().0.store().clone();
-        let flattened_labels = ConflictLabels::from_merge(
-            merge
-                .map(|(tree, label)| tree.labels_by_term(label))
-                .flatten()
-                .map(|&label| label.to_owned()),
-        );
-        let flattened_tree_ids: Merge<TreeId> = merge
-            .into_map(|(tree, _label)| tree.into_tree_ids())
-            .flatten();
-
-        let (labels, tree_ids) = flattened_labels.simplify_with(&flattened_tree_ids);
+        let merge = merge.into_map(|(tree, label)| (tree.into(), label));
+        let (store, trees, labels) = flatten_views(merge);
+        let tree_ids = trees.into_map(|(tree_id, _filter)| tree_id);
         Self::new(store, tree_ids, labels)
     }
+}
+
+/// Flattens a merge of views into a merge of their trees, each with the filter
+/// of its view, and simplifies it.
+fn flatten_views<'a>(
+    merge: Merge<(MergedTreeView<'a>, String)>,
+) -> (Arc<Store>, Merge<FilteredTreeId<'a>>, ConflictLabels) {
+    debug_assert!(
+        merge
+            .iter()
+            .map(|(view, _)| Arc::as_ptr(view.tree.store()))
+            .all_equal()
+    );
+    let store = merge.first().0.tree.store().clone();
+    let flattened_labels = ConflictLabels::from_merge(
+        merge
+            .map(|(view, label)| view.tree.labels_by_term(label))
+            .flatten()
+            .map(|&label| label.to_owned()),
+    );
+    let flattened_trees: Merge<FilteredTreeId<'a>> = merge
+        .into_map(|(view, _label)| {
+            let filter = view.filter;
+            view.tree
+                .into_tree_ids()
+                .into_map(move |tree_id| (tree_id, filter))
+        })
+        .flatten();
+
+    let (labels, trees) = flattened_labels.simplify_with(&flattened_trees);
+    (store, trees, labels)
 }
 
 /// A single entry in a tree diff.
